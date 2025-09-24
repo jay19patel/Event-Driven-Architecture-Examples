@@ -6,12 +6,18 @@ import uuid
 import os
 import time
 from datetime import datetime
+import threading
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
 
 app = Flask(__name__)
 CORS(app)
 
-# In-memory task storage (in production, use database)
+# In-memory task storage and monitoring
 tasks_db = {}
+task_analytics = []
+email_sent_tasks = set()  # Track which tasks already sent email
 
 def get_rabbitmq_connection():
     rabbitmq_host = os.getenv('RABBITMQ_HOST', 'localhost')
@@ -24,12 +30,13 @@ def setup_queues():
     connection = get_rabbitmq_connection()
     channel = connection.channel()
 
-    # Declare 3 queues
+    # Simple queue setup - no TTL or complex features
     queues = ['queue1', 'queue2', 'queue3']
     for queue in queues:
         channel.queue_declare(queue=queue, durable=True)
 
     connection.close()
+    print("Queues set up successfully")
 
 @app.route('/')
 def index():
@@ -45,17 +52,17 @@ def send_task():
         if not company_name:
             return jsonify({'error': 'Company name is required'}), 400
 
-        # Create task payload
+        # Create simple task
         task = {
             'id': task_id,
             'company_name': company_name
         }
 
-        # Send to one of the 3 queues (round-robin)
+        # Send to random queue (hash-based)
         queue_index = hash(task_id) % 3
         queue_name = f'queue{queue_index + 1}'
 
-        # Store task in memory with initial status
+        # Store task in memory with tracking
         tasks_db[task_id] = {
             'id': task_id,
             'company_name': company_name,
@@ -63,7 +70,8 @@ def send_task():
             'status': 'pending',
             'submitted_at': datetime.now().isoformat(),
             'started_at': None,
-            'completed_at': None
+            'completed_at': None,
+            'result': None
         }
 
         connection = get_rabbitmq_connection()
@@ -80,7 +88,6 @@ def send_task():
 
         return jsonify({
             'success': True,
-            'message': f'Task sent successfully to {queue_name}',
             'task_id': task_id,
             'company_name': company_name,
             'queue': queue_name
@@ -93,17 +100,6 @@ def send_task():
 def get_task_status(task_id):
     if task_id in tasks_db:
         task = tasks_db[task_id].copy()
-
-        # Check if task is stuck (more than 30 seconds without completion)
-        if task['status'] == 'pending' or task['status'] == 'processing':
-            submitted_time = datetime.fromisoformat(task['submitted_at'])
-            time_elapsed = (datetime.now() - submitted_time).total_seconds()
-
-            if time_elapsed > 30:  # 30 seconds timeout
-                task['status'] = 'failed'
-                task['error'] = 'Worker timeout or unavailable'
-                tasks_db[task_id] = task
-
         return jsonify(task)
     else:
         return jsonify({'error': 'Task not found'}), 404
@@ -114,6 +110,7 @@ def update_task_status():
         data = request.json
         task_id = data.get('id')
         new_status = data.get('status')
+        result = data.get('result')
 
         if task_id in tasks_db:
             tasks_db[task_id]['status'] = new_status
@@ -122,6 +119,8 @@ def update_task_status():
                 tasks_db[task_id]['started_at'] = datetime.now().isoformat()
             elif new_status == 'completed':
                 tasks_db[task_id]['completed_at'] = datetime.now().isoformat()
+                if result:
+                    tasks_db[task_id]['result'] = result
 
             return jsonify({'success': True})
         else:
@@ -130,6 +129,85 @@ def update_task_status():
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
+@app.route('/analytics')
+def get_analytics():
+    return jsonify(task_analytics)
+
+@app.route('/analytics-page')
+def analytics_page():
+    return '''
+    <h1>Task Analytics</h1>
+    <div id="analytics"></div>
+    <script>
+        fetch('/analytics')
+        .then(r => r.json())
+        .then(data => {
+            document.getElementById('analytics').innerHTML =
+                '<pre>' + JSON.stringify(data, null, 2) + '</pre>';
+        });
+    </script>
+    <style>
+        body { font-family: monospace; padding: 20px; }
+        pre { background: #f5f5f5; padding: 20px; border-radius: 5px; }
+    </style>
+    '''
+
+def monitor_tasks():
+    """Background task monitoring for timeouts and worker availability"""
+    while True:
+        try:
+            current_time = datetime.now()
+
+            for task_id, task in tasks_db.items():
+                if task['status'] in ['pending', 'processing']:
+                    submitted_time = datetime.fromisoformat(task['submitted_at'])
+                    elapsed_seconds = (current_time - submitted_time).total_seconds()
+
+                    # Check for timeout (60+ seconds)
+                    if elapsed_seconds > 60:
+                        task['status'] = 'cancelled'
+                        task['completed_at'] = current_time.isoformat()
+
+                        # Add to analytics
+                        analytics_entry = {
+                            'task_id': task_id,
+                            'company_name': task['company_name'],
+                            'queue': task['queue'],
+                            'issue': 'Process timeout - took more than 60 seconds',
+                            'elapsed_time': f"{int(elapsed_seconds)} seconds",
+                            'detected_at': current_time.isoformat(),
+                            'status': 'cancelled'
+                        }
+                        task_analytics.append(analytics_entry)
+
+                    # Check for worker not available (10+ seconds still pending)
+                    elif task['status'] == 'pending' and elapsed_seconds > 10:
+                        task['status'] = 'cancelled'
+                        task['completed_at'] = current_time.isoformat()
+
+                        # Add to analytics
+                        analytics_entry = {
+                            'task_id': task_id,
+                            'company_name': task['company_name'],
+                            'queue': task['queue'],
+                            'issue': 'Worker not available - no worker picked up task in 10 seconds',
+                            'elapsed_time': f"{int(elapsed_seconds)} seconds",
+                            'detected_at': current_time.isoformat(),
+                            'status': 'cancelled'
+                        }
+                        task_analytics.append(analytics_entry)
+
+        except Exception as e:
+            print(f"Monitor error: {e}")
+
+        time.sleep(5)  # Check every 5 seconds
+
+def start_monitoring():
+    """Start background monitoring thread"""
+    monitor_thread = threading.Thread(target=monitor_tasks, daemon=True)
+    monitor_thread.start()
+
 if __name__ == '__main__':
     setup_queues()
+    start_monitoring()
     app.run(host='0.0.0.0', port=5000, debug=True)

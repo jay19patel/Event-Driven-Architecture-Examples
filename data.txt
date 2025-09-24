@@ -1,0 +1,74 @@
+🕒 RabbitMQ Time-Based Features:
+
+  1. Message TTL (Time To Live)
+
+  # Queue level TTL - 60 seconds
+  channel.queue_declare(queue='myqueue',
+                       arguments={'x-message-ttl': 60000})  # milliseconds
+
+  # Per message TTL
+  channel.basic_publish(
+      exchange='',
+      routing_key='myqueue',
+      body='message',
+      properties=pika.BasicProperties(expiration='60000')  # milliseconds
+  )
+
+  2. Consumer Acknowledgment Timeout
+
+  # Connection level timeout
+  connection = pika.BlockingConnection(
+      pika.ConnectionParameters(
+          host='localhost',
+          heartbeat=600,  # 10 minutes
+          blocked_connection_timeout=300  # 5 minutes
+      )
+  )
+
+  # Consumer timeout
+  channel.basic_qos(prefetch_count=1)
+  channel.basic_consume(queue='myqueue',
+                       on_message_callback=callback,
+                       consumer_timeout=60)  # 60 seconds
+
+  3. Dead Letter Exchange (DLX)
+
+  # Queue with DLX for failed/expired messages
+  channel.queue_declare(
+      queue='work_queue',
+      arguments={
+          'x-message-ttl': 60000,  # 60 seconds
+          'x-dead-letter-exchange': 'failed_messages',
+          'x-dead-letter-routing-key': 'failed'
+      }
+  )
+
+  # Dead letter exchange setup
+  channel.exchange_declare(exchange='failed_messages',
+                          exchange_type='direct')
+  channel.queue_declare(queue='failed_queue')
+  channel.queue_bind(exchange='failed_messages',
+                     queue='failed_queue',
+                     routing_key='failed')
+
+  4. Delayed Message Plugin
+
+  # Schedule message for future delivery
+  channel.basic_publish(
+      exchange='delayed_exchange',
+      routing_key='myqueue',
+      body='delayed message',
+      properties=pika.BasicProperties(
+          headers={'x-delay': 60000}  # 60 seconds delay
+      )
+  )
+
+  5. Consumer Cancel Notification
+
+  # Automatic cancellation on timeout
+  channel.basic_consume(
+      queue='myqueue',
+      on_message_callback=callback,
+      consumer_tag='my_consumer',
+      arguments={'x-cancel-on-ha-failover': True}
+  )
