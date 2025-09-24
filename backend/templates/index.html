@@ -74,6 +74,63 @@
             color: #0c5460;
             border: 1px solid #bee5eb;
         }
+        .task-table {
+            margin-top: 30px;
+            width: 100%;
+            border-collapse: collapse;
+            background: white;
+            border-radius: 5px;
+            overflow: hidden;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        .task-table th, .task-table td {
+            padding: 12px;
+            text-align: left;
+            border-bottom: 1px solid #ddd;
+        }
+        .task-table th {
+            background-color: #f8f9fa;
+            font-weight: bold;
+        }
+        .status-pending {
+            color: #856404;
+            background-color: #fff3cd;
+            padding: 4px 8px;
+            border-radius: 3px;
+            font-size: 12px;
+        }
+        .status-processing {
+            color: #004085;
+            background-color: #cce7ff;
+            padding: 4px 8px;
+            border-radius: 3px;
+            font-size: 12px;
+            animation: pulse 1.5s infinite;
+        }
+        .status-completed {
+            color: #155724;
+            background-color: #d4edda;
+            padding: 4px 8px;
+            border-radius: 3px;
+            font-size: 12px;
+        }
+        .status-failed {
+            color: #721c24;
+            background-color: #f8d7da;
+            padding: 4px 8px;
+            border-radius: 3px;
+            font-size: 12px;
+        }
+        @keyframes pulse {
+            0% { opacity: 1; }
+            50% { opacity: 0.7; }
+            100% { opacity: 1; }
+        }
+        .no-tasks {
+            text-align: center;
+            color: #666;
+            font-style: italic;
+        }
     </style>
 </head>
 <body>
@@ -91,6 +148,28 @@
             <button type="submit" id="submitBtn">Send Task to Queue</button>
         </form>
         <div id="message"></div>
+
+        <div class="task-history">
+            <h2>📋 Task History</h2>
+            <table class="task-table" id="taskTable">
+                <thead>
+                    <tr>
+                        <th>Task ID</th>
+                        <th>Company</th>
+                        <th>Queue</th>
+                        <th>Status</th>
+                        <th>Submitted At</th>
+                        <th>Execution Time</th>
+                        <th>Error</th>
+                    </tr>
+                </thead>
+                <tbody id="taskTableBody">
+                    <tr class="no-tasks">
+                        <td colspan="7">No tasks submitted yet</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
     </div>
 
     <script>
@@ -98,6 +177,10 @@
             const form = document.getElementById('taskForm');
             const messageDiv = document.getElementById('message');
             const submitBtn = document.getElementById('submitBtn');
+            const taskTableBody = document.getElementById('taskTableBody');
+
+            // Task storage
+            let tasks = JSON.parse(localStorage.getItem('tasks') || '[]');
 
             form.addEventListener('submit', async function(e) {
                 e.preventDefault();
@@ -135,6 +218,23 @@
                     const data = await response.json();
 
                     if (response.ok) {
+                        // Add task to table
+                        const task = {
+                            id: data.task_id,
+                            company: data.company_name,
+                            queue: data.queue,
+                            status: 'pending',
+                            submittedAt: new Date(),
+                            executionTime: null
+                        };
+
+                        tasks.unshift(task);
+                        localStorage.setItem('tasks', JSON.stringify(tasks));
+                        updateTaskTable();
+
+                        // Start polling for real status from backend
+                        pollTaskStatus(task.id);
+
                         showMessage(
                             `✅ Task sent successfully!<br>
                             <strong>Company:</strong> ${data.company_name}<br>
@@ -166,6 +266,102 @@
                     }, 8000);
                 }
             }
+
+            function updateTaskStatus(taskId, newStatus) {
+                const task = tasks.find(t => t.id === taskId);
+                if (task) {
+                    task.status = newStatus;
+                    if (newStatus === 'completed') {
+                        task.executionTime = new Date();
+                    }
+                    localStorage.setItem('tasks', JSON.stringify(tasks));
+                    updateTaskTable();
+                }
+            }
+
+            function updateTaskTable() {
+                taskTableBody.innerHTML = '';
+
+                if (tasks.length === 0) {
+                    taskTableBody.innerHTML = '<tr class="no-tasks"><td colspan="7">No tasks submitted yet</td></tr>';
+                    return;
+                }
+
+                tasks.forEach(task => {
+                    const row = document.createElement('tr');
+                    const submittedTime = new Date(task.submittedAt).toLocaleTimeString();
+                    let executionTime = '-';
+
+                    if (task.executionTime) {
+                        const execTime = Math.round((new Date(task.executionTime) - new Date(task.submittedAt)) / 1000);
+                        executionTime = `${execTime}s`;
+                    } else if (task.status === 'processing') {
+                        const currentTime = Math.round((new Date() - new Date(task.submittedAt)) / 1000);
+                        executionTime = `${currentTime}s (ongoing)`;
+                    }
+
+                    const errorMessage = task.error || '-';
+
+                    row.innerHTML = `
+                        <td>${task.id}</td>
+                        <td>${task.company}</td>
+                        <td>${task.queue}</td>
+                        <td><span class="status-${task.status}">${task.status.toUpperCase()}</span></td>
+                        <td>${submittedTime}</td>
+                        <td>${executionTime}</td>
+                        <td>${errorMessage}</td>
+                    `;
+                    taskTableBody.appendChild(row);
+                });
+            }
+
+            // Update table on page load
+            updateTaskTable();
+
+            function pollTaskStatus(taskId) {
+                const poll = async () => {
+                    try {
+                        const response = await fetch(`/task-status/${taskId}`);
+                        if (response.ok) {
+                            const backendTask = await response.json();
+                            const localTask = tasks.find(t => t.id === taskId);
+
+                            if (localTask && localTask.status !== backendTask.status) {
+                                localTask.status = backendTask.status;
+
+                                if (backendTask.status === 'completed') {
+                                    localTask.executionTime = new Date();
+                                } else if (backendTask.status === 'failed') {
+                                    localTask.error = backendTask.error || 'Worker failed';
+                                }
+
+                                localStorage.setItem('tasks', JSON.stringify(tasks));
+                                updateTaskTable();
+                            }
+
+                            // Continue polling if task is not completed or failed
+                            if (backendTask.status === 'pending' || backendTask.status === 'processing') {
+                                setTimeout(poll, 2000); // Poll every 2 seconds
+                            }
+                        }
+                    } catch (error) {
+                        console.error('Error polling task status:', error);
+                        // Retry after 5 seconds on error
+                        setTimeout(poll, 5000);
+                    }
+                };
+
+                // Start polling after 1 second
+                setTimeout(poll, 1000);
+            }
+
+            // Update processing times every second for display
+            setInterval(() => {
+                const hasProcessingTasks = tasks.some(t => t.status === 'processing');
+                if (hasProcessingTasks) {
+                    updateTaskTable();
+                }
+            }, 1000);
         });
     </script>
 </body>

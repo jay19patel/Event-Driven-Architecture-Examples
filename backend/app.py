@@ -4,9 +4,14 @@ import pika
 import json
 import uuid
 import os
+import time
+from datetime import datetime
 
 app = Flask(__name__)
 CORS(app)
+
+# In-memory task storage (in production, use database)
+tasks_db = {}
 
 def get_rabbitmq_connection():
     rabbitmq_host = os.getenv('RABBITMQ_HOST', 'localhost')
@@ -50,6 +55,17 @@ def send_task():
         queue_index = hash(task_id) % 3
         queue_name = f'queue{queue_index + 1}'
 
+        # Store task in memory with initial status
+        tasks_db[task_id] = {
+            'id': task_id,
+            'company_name': company_name,
+            'queue': queue_name,
+            'status': 'pending',
+            'submitted_at': datetime.now().isoformat(),
+            'started_at': None,
+            'completed_at': None
+        }
+
         connection = get_rabbitmq_connection()
         channel = connection.channel()
 
@@ -69,6 +85,47 @@ def send_task():
             'company_name': company_name,
             'queue': queue_name
         })
+
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/task-status/<task_id>', methods=['GET'])
+def get_task_status(task_id):
+    if task_id in tasks_db:
+        task = tasks_db[task_id].copy()
+
+        # Check if task is stuck (more than 30 seconds without completion)
+        if task['status'] == 'pending' or task['status'] == 'processing':
+            submitted_time = datetime.fromisoformat(task['submitted_at'])
+            time_elapsed = (datetime.now() - submitted_time).total_seconds()
+
+            if time_elapsed > 30:  # 30 seconds timeout
+                task['status'] = 'failed'
+                task['error'] = 'Worker timeout or unavailable'
+                tasks_db[task_id] = task
+
+        return jsonify(task)
+    else:
+        return jsonify({'error': 'Task not found'}), 404
+
+@app.route('/update-task-status', methods=['POST'])
+def update_task_status():
+    try:
+        data = request.json
+        task_id = data.get('id')
+        new_status = data.get('status')
+
+        if task_id in tasks_db:
+            tasks_db[task_id]['status'] = new_status
+
+            if new_status == 'processing':
+                tasks_db[task_id]['started_at'] = datetime.now().isoformat()
+            elif new_status == 'completed':
+                tasks_db[task_id]['completed_at'] = datetime.now().isoformat()
+
+            return jsonify({'success': True})
+        else:
+            return jsonify({'error': 'Task not found'}), 404
 
     except Exception as e:
         return jsonify({'error': str(e)}), 500
